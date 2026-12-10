@@ -1,0 +1,16 @@
+{
+  "name": "sc3-whatsapp-bot",
+  "version": "1.0.0",
+  "description": "Lightweight WhatsApp auto-reply bot for SC3 trade automation demo. Receives Twilio WhatsApp webhook, asks Gemini for a reply, responds with TwiML.",
+  "main": "server.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}
