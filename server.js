@@ -45,6 +45,10 @@ const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID || "";
 const TWILIO_API_KEY = process.env.TWILIO_API_KEY || "";
 const TWILIO_API_SECRET = process.env.TWILIO_API_SECRET || "";
 const TWILIO_FROM_NUMBER = process.env.TWILIO_FROM_NUMBER || "";
+const TWILIO_SMS_FROM_NUMBER = process.env.TWILIO_SMS_FROM_NUMBER || "";
+const OWNER_PHONE = process.env.OWNER_PHONE || "";
+const GOOGLE_SHEET_WEBHOOK_URL = process.env.GOOGLE_SHEET_WEBHOOK_URL || "";
+const ADMIN_KEY = process.env.ADMIN_KEY || "";
 
 const GEMINI_MODEL = "gemini-3.5-flash-lite";
 const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
@@ -65,9 +69,16 @@ function twiml(message) {
   return `<?xml version="1.0" encoding="UTF-8"?><Response><Message>${xmlEscape(message)}</Message></Response>`;
 }
 
+// Owner-set notice (e.g. "closed today, rain"). In-memory only - resets on redeploy/restart.
+let currentNotice = "";
+
 async function askGemini(customerMessage) {
+  const noticeLine = currentNotice
+    ? `\nIMPORTANT CURRENT NOTICE from the business owner, tell every customer this first before anything else: "${currentNotice}"`
+    : "";
+
   const systemPrompt = `You are the virtual WhatsApp receptionist for ${BUSINESS_NAME}, a home-services trade business (plumbing/HVAC/electrical).
-Reply in under 50 words, friendly and plain.
+Reply in under 50 words, friendly and plain.${noticeLine}
 If the message describes an emergency (flooding, burst pipe, gas smell, no power/heat in freezing weather, electrical sparks/fire risk), start your reply with "EMERGENCY:" and tell them help is being alerted now.
 Otherwise just confirm you got their request and say someone will follow up shortly to schedule it, and ask for their address if not given.`;
 
@@ -127,6 +138,60 @@ async function sendWhatsApp(toNumber, body) {
     throw new Error(`Twilio send failed (${resp.status}): ${text}`);
   }
   return JSON.parse(text);
+}
+
+// Plain SMS (not WhatsApp sandbox) - used for the instant owner alert, since the
+// WhatsApp sandbox number can't free-send outbound without a template.
+async function sendSms(toNumber, body) {
+  const url = `https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Messages.json`;
+  const params = new URLSearchParams({
+    To: toNumber,
+    From: TWILIO_SMS_FROM_NUMBER,
+    Body: body,
+  });
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: TWILIO_AUTH_HEADER,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: params.toString(),
+  });
+  const text = await resp.text().catch(() => "");
+  if (!resp.ok) {
+    throw new Error(`Twilio SMS send failed (${resp.status}): ${text}`);
+  }
+  return JSON.parse(text);
+}
+
+// In-memory complaint/escalation log, visible at GET /owner/complaints for testing.
+const complaintLog = [];
+
+async function logAndNotify(complaint) {
+  complaintLog.unshift(complaint);
+  if (complaintLog.length > 200) complaintLog.length = 200;
+
+  const alertText = `COMPLAINT - ${complaint.name}, ${complaint.contact}, "${complaint.issue}"`;
+
+  if (TWILIO_ACCOUNT_SID && TWILIO_API_KEY && TWILIO_API_SECRET && TWILIO_SMS_FROM_NUMBER && OWNER_PHONE) {
+    try {
+      await sendSms(OWNER_PHONE, alertText);
+    } catch (err) {
+      console.error("Owner SMS alert failed:", err.message);
+    }
+  }
+
+  if (GOOGLE_SHEET_WEBHOOK_URL) {
+    try {
+      await fetch(GOOGLE_SHEET_WEBHOOK_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(complaint),
+      });
+    } catch (err) {
+      console.error("Sheet webhook failed:", err.message);
+    }
+  }
 }
 
 const processedSids = new Set();
@@ -294,6 +359,7 @@ const CHAT_PAGE = `<!DOCTYPE html>
   const messagesEl = document.getElementById("messages");
   const inputEl = document.getElementById("input");
   const sendBtn = document.getElementById("send");
+  const sessionId = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()));
 
   function addBubble(text, who) {
     const div = document.createElement("div");
@@ -318,7 +384,7 @@ const CHAT_PAGE = `<!DOCTYPE html>
       const resp = await fetch("/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text }),
+        body: JSON.stringify({ message: text, sessionId }),
       });
       const data = await resp.json();
       typingEl.remove();
@@ -342,11 +408,102 @@ app.get("/", (req, res) => {
   res.send(CHAT_PAGE);
 });
 
+// Owner admin command handler. Real WhatsApp: check sender phone == owner's number.
+// This demo chat has no phone number, so "ADMIN:" prefix simulates the owner channel.
+function handleAdminCommand(raw) {
+  const match = /^ADMIN:\s*(.*)$/is.exec(raw.trim());
+  if (!match) return null;
+  const cmd = match[1].trim();
+  if (/^clear$/i.test(cmd)) {
+    currentNotice = "";
+    return "Notice cleared. Bot is back to normal replies.";
+  }
+  currentNotice = cmd;
+  return `Got it - I'll tell every customer: "${cmd}". Send "ADMIN: CLEAR" to remove it.`;
+}
+
+// Escalation: customer wants a real human / has a complaint.
+const ESCALATION_PATTERN = /\b(talk to (a |an )?(real )?(person|human)|real human|speak to someone|complaint|not working|broken|unresolved)\b/i;
+
+// Per-conversation state for the hand-off flow (name -> contact -> issue -> done).
+// In-memory only, keyed by sessionId (web demo) or caller phone (WhatsApp).
+const sessions = new Map();
+function getSession(id) {
+  if (!sessions.has(id)) sessions.set(id, { stage: "normal" });
+  return sessions.get(id);
+}
+
+// Runs the hand-off flow. Returns a reply string, or null if this message
+// should instead go to the normal AI flow.
+async function handleEscalationFlow(session, message) {
+  if (session.stage === "normal") {
+    if (!ESCALATION_PATTERN.test(message)) return null;
+    session.stage = "awaiting_name";
+    return "I'll get a real person to help with that. Can I get your name?";
+  }
+
+  if (session.stage === "awaiting_name") {
+    session.name = message.trim().slice(0, 200);
+    session.stage = "awaiting_contact";
+    return `Thanks ${session.name}. What's the best phone number or email to reach you on?`;
+  }
+
+  if (session.stage === "awaiting_contact") {
+    session.contact = message.trim().slice(0, 200);
+    session.stage = "awaiting_issue";
+    return "Got it. Can you describe the problem in your own words?";
+  }
+
+  if (session.stage === "awaiting_issue") {
+    session.issue = message.trim().slice(0, 500);
+    const complaint = {
+      name: session.name || "(not given)",
+      contact: session.contact || "(not given)",
+      issue: session.issue,
+      timestamp: new Date().toISOString(),
+    };
+    await logAndNotify(complaint);
+    session.stage = "normal";
+    delete session.name;
+    delete session.contact;
+    delete session.issue;
+    return "Thanks - this has been sent straight to our team and they'll reach out to you directly. Anything else I can help with?";
+  }
+
+  return null;
+}
+
+// Simple read-only view of logged complaints, for testing/demo.
+// Protect with ?key=... if ADMIN_KEY is set; open if not (test mode).
+app.get("/owner/complaints", (req, res) => {
+  if (ADMIN_KEY && req.query.key !== ADMIN_KEY) {
+    return res.status(403).json({ error: "forbidden" });
+  }
+  res.json({ count: complaintLog.length, complaints: complaintLog });
+});
+
 app.post("/chat", rateLimit(20), async (req, res) => {
   const customerMessage = ((req.body && req.body.message) || "").toString().slice(0, 1000);
+  const sessionId = ((req.body && req.body.sessionId) || "anon").toString().slice(0, 100);
   if (!customerMessage.trim()) {
     return res.json({ reply: "Sorry, I didn't get a message - can you try again?" });
   }
+
+  const adminReply = handleAdminCommand(customerMessage);
+  if (adminReply !== null) {
+    return res.json({ reply: adminReply });
+  }
+
+  const session = getSession(sessionId);
+  try {
+    const escalationReply = await handleEscalationFlow(session, customerMessage);
+    if (escalationReply !== null) {
+      return res.json({ reply: escalationReply });
+    }
+  } catch (err) {
+    console.error("Escalation flow error:", err.message);
+  }
+
   let reply;
   try {
     reply = await askGemini(customerMessage);
@@ -358,6 +515,25 @@ app.post("/chat", rateLimit(20), async (req, res) => {
 
 app.post("/whatsapp", rateLimit(20), async (req, res) => {
   const customerMessage = (req.body.Body || "").toString().slice(0, 1000);
+  const sessionId = (req.body.From || "anon").toString().slice(0, 100);
+
+  const adminReply = handleAdminCommand(customerMessage);
+  if (adminReply !== null) {
+    res.set("Content-Type", "text/xml");
+    return res.send(twiml(adminReply));
+  }
+
+  const session = getSession(sessionId);
+  try {
+    const escalationReply = await handleEscalationFlow(session, customerMessage);
+    if (escalationReply !== null) {
+      res.set("Content-Type", "text/xml");
+      return res.send(twiml(escalationReply));
+    }
+  } catch (err) {
+    console.error("Escalation flow error:", err.message);
+  }
+
   let reply;
   try {
     reply = await askGemini(customerMessage);
