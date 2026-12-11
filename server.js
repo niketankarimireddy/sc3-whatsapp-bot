@@ -13,7 +13,7 @@ const TWILIO_API_KEY = process.env.TWILIO_API_KEY || "";
 const TWILIO_API_SECRET = process.env.TWILIO_API_SECRET || "";
 const TWILIO_FROM_NUMBER = process.env.TWILIO_FROM_NUMBER || "";
 
-const GEMINI_MODEL = "gemini-2.0-flash";
+const GEMINI_MODEL = "gemini-3.8-flash";
 const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
 
 const TWILIO_AUTH_HEADER =
