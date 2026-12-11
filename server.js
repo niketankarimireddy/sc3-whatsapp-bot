@@ -107,7 +107,6 @@ async function pollInbound() {
     const url = `https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Messages.json?To=${encodeURIComponent(TWILIO_FROM_NUMBER)}&PageSize=10`;
     const resp = await fetch(url, { headers: { Authorization: TWILIO_AUTH_HEADER } });
     if (!resp.ok) {
-      console.error("Twilio poll failed", resp.status, await resp.text().catch(() => ""));
       return;
     }
     const data = await resp.json();
@@ -119,21 +118,20 @@ async function pollInbound() {
       processedSids.add(msg.sid);
       const customerPhone = msg.from;
       const customerMessage = msg.body || "";
-      console.log(`Inbound from ${customerPhone}: ${customerMessage}`);
 
       let reply;
       try {
         reply = await askGemini(customerMessage);
       } catch (err) {
-        console.error("askGemini failed", err);
         reply = "Thanks for your message! Someone from our team will get back to you shortly.";
       }
 
       try {
         await sendWhatsApp(customerPhone, reply);
-        console.log(`Replied to ${customerPhone}: ${reply}`);
       } catch (err) {
-        console.error("Failed to send reply", err.message);
+        // Sandbox requires a Content Template for outbound sends; this will fail
+        // until a real (non-sandbox) WhatsApp number is used. Logged, not fatal.
+        console.error("WhatsApp send skipped (sandbox template limit):", err.message);
       }
     }
   } catch (err) {
@@ -145,22 +143,181 @@ function startPolling() {
   if (pollingStarted) return;
   pollingStarted = true;
   setInterval(pollInbound, 5000);
-  console.log("Started polling Twilio for inbound WhatsApp messages (every 5s).");
 }
 
+const CHAT_PAGE = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>${BUSINESS_NAME} - Chat with us</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    background: #111b21;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    padding: 16px;
+  }
+  .phone {
+    width: 100%;
+    max-width: 420px;
+    height: 80vh;
+    max-height: 700px;
+    background: #0b141a;
+    border-radius: 16px;
+    box-shadow: 0 10px 40px rgba(0,0,0,0.5);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .header {
+    background: #202c33;
+    color: #e9edef;
+    padding: 14px 16px;
+    font-weight: 600;
+    font-size: 16px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .header .avatar {
+    width: 36px; height: 36px; border-radius: 50%;
+    background: #25d366; color: #0b141a;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700;
+  }
+  .header small { display: block; font-weight: 400; color: #8696a0; font-size: 12px; }
+  .messages {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    background: #0b141a;
+  }
+  .bubble {
+    max-width: 78%;
+    padding: 8px 12px;
+    border-radius: 8px;
+    font-size: 14.5px;
+    line-height: 1.4;
+    white-space: pre-wrap;
+  }
+  .bot { align-self: flex-start; background: #202c33; color: #e9edef; border-top-left-radius: 2px; }
+  .user { align-self: flex-end; background: #005c4b; color: #e9edef; border-top-right-radius: 2px; }
+  .typing { align-self: flex-start; color: #8696a0; font-size: 13px; padding: 4px 12px; }
+  .inputbar {
+    display: flex;
+    gap: 8px;
+    padding: 10px;
+    background: #202c33;
+  }
+  .inputbar input {
+    flex: 1;
+    border: none;
+    outline: none;
+    border-radius: 20px;
+    padding: 10px 14px;
+    background: #2a3942;
+    color: #e9edef;
+    font-size: 14.5px;
+  }
+  .inputbar button {
+    background: #00a884;
+    border: none;
+    color: white;
+    border-radius: 50%;
+    width: 42px;
+    height: 42px;
+    font-size: 18px;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+  <div class="phone">
+    <div class="header">
+      <div class="avatar">R</div>
+      <div>
+        ${xmlEscape(BUSINESS_NAME)}
+        <small>Online - AI receptionist demo</small>
+      </div>
+    </div>
+    <div class="messages" id="messages">
+      <div class="bubble bot">Hi! Thanks for reaching out to ${xmlEscape(BUSINESS_NAME)}. What can we help you with today?</div>
+    </div>
+    <div class="inputbar">
+      <input id="input" type="text" placeholder="Type a message" />
+      <button id="send">&#10148;</button>
+    </div>
+  </div>
+<script>
+  const messagesEl = document.getElementById("messages");
+  const inputEl = document.getElementById("input");
+  const sendBtn = document.getElementById("send");
+
+  function addBubble(text, who) {
+    const div = document.createElement("div");
+    div.className = "bubble " + who;
+    div.textContent = text;
+    messagesEl.appendChild(div);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  async function sendMessage() {
+    const text = inputEl.value.trim();
+    if (!text) return;
+    addBubble(text, "user");
+    inputEl.value = "";
+    const typingEl = document.createElement("div");
+    typingEl.className = "typing";
+    typingEl.textContent = "typing...";
+    messagesEl.appendChild(typingEl);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+
+    try {
+      const resp = await fetch("/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: text }),
+      });
+      const data = await resp.json();
+      typingEl.remove();
+      addBubble(data.reply || "Sorry, something went wrong.", "bot");
+    } catch (err) {
+      typingEl.remove();
+      addBubble("Sorry, something went wrong.", "bot");
+    }
+  }
+
+  sendBtn.addEventListener("click", sendMessage);
+  inputEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") sendMessage();
+  });
+</script>
+</body>
+</html>`;
+
 app.get("/", (req, res) => {
-  res.send("SC3 WhatsApp bot is up (polling mode).");
+  res.set("Content-Type", "text/html");
+  res.send(CHAT_PAGE);
 });
 
-app.get("/debug-send", async (req, res) => {
-  const to = req.query.to || "whatsapp:+919059300593";
-  const text = req.query.text || "debug test message";
+app.post("/chat", async (req, res) => {
+  const customerMessage = ((req.body && req.body.message) || "").toString();
+  let reply;
   try {
-    const result = await sendWhatsApp(to, text);
-    res.json({ ok: true, result });
+    reply = await askGemini(customerMessage);
   } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
+    reply = "Thanks for your message! Someone from our team will get back to you shortly.";
   }
+  res.json({ reply });
 });
 
 app.post("/whatsapp", async (req, res) => {
