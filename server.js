@@ -45,7 +45,7 @@ Otherwise just confirm you got their request and say someone will follow up shor
         parts: [{ text: `${systemPrompt}\n\nCustomer message: """${customerMessage}"""` }],
       },
     ],
-    generationConfig: { temperature: 0.4, maxOutputTokens: 400, thinkingConfig: { thinkingBudget: 0 } },
+          generationConfig: { temperature: 0.4, maxOutputTokens: 400 },
   };
 
   const resp = await fetch(GEMINI_URL, {
