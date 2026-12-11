@@ -89,11 +89,11 @@ async function sendWhatsApp(toNumber, body) {
     },
     body: params.toString(),
   });
+  const text = await resp.text().catch(() => "");
   if (!resp.ok) {
-    const errText = await resp.text().catch(() => "");
-    throw new Error(`Twilio send failed (${resp.status}): ${errText}`);
+    throw new Error(`Twilio send failed (${resp.status}): ${text}`);
   }
-  return resp.json();
+  return JSON.parse(text);
 }
 
 const processedSids = new Set();
@@ -150,6 +150,17 @@ function startPolling() {
 
 app.get("/", (req, res) => {
   res.send("SC3 WhatsApp bot is up (polling mode).");
+});
+
+app.get("/debug-send", async (req, res) => {
+  const to = req.query.to || "whatsapp:+919059300593";
+  const text = req.query.text || "debug test message";
+  try {
+    const result = await sendWhatsApp(to, text);
+    res.json({ ok: true, result });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 app.post("/whatsapp", async (req, res) => {
