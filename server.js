@@ -45,7 +45,7 @@ Otherwise just confirm you got their request and say someone will follow up shor
         parts: [{ text: `${systemPrompt}\n\nCustomer message: """${customerMessage}"""` }],
       },
     ],
-        generationConfig: { temperature: 0.4, maxOutputTokens: 400, thinkingConfig: { thinkingBudget: 0 } },
+    generationConfig: { temperature: 0.4, maxOutputTokens: 400, thinkingConfig: { thinkingBudget: 0 } },
   };
 
   const resp = await fetch(GEMINI_URL, {
@@ -129,8 +129,6 @@ async function pollInbound() {
       try {
         await sendWhatsApp(customerPhone, reply);
       } catch (err) {
-        // Sandbox requires a Content Template for outbound sends; this will fail
-        // until a real (non-sandbox) WhatsApp number is used. Logged, not fatal.
         console.error("WhatsApp send skipped (sandbox template limit):", err.message);
       }
     }
