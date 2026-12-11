@@ -2,7 +2,40 @@ const express = require("express");
 
 const app = express();
 app.use(express.urlencoded({ extended: false }));
-app.use(express.json());
+app.use(express.json({ limit: "20kb" }));
+
+// Security headers (checklist item 28)
+app.use((req, res, next) => {
+  res.set("X-Content-Type-Options", "nosniff");
+  res.set("X-Frame-Options", "DENY");
+  res.set("Referrer-Policy", "no-referrer");
+  res.set(
+    "Content-Security-Policy",
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'"
+  );
+  next();
+});
+
+// Simple in-memory rate limiter (checklist item 30) - caps abuse/cost on /chat and /whatsapp
+const rateMap = new Map();
+function rateLimit(maxPerMinute) {
+  return (req, res, next) => {
+    const key = req.ip || "unknown";
+    const now = Date.now();
+    const windowMs = 60000;
+    const entry = rateMap.get(key) || { count: 0, resetAt: now + windowMs };
+    if (now > entry.resetAt) {
+      entry.count = 0;
+      entry.resetAt = now + windowMs;
+    }
+    entry.count += 1;
+    rateMap.set(key, entry);
+    if (entry.count > maxPerMinute) {
+      return res.status(429).json({ reply: "Too many messages - please wait a moment and try again." });
+    }
+    next();
+  };
+}
 
 const PORT = process.env.PORT || 10000;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
@@ -45,7 +78,7 @@ Otherwise just confirm you got their request and say someone will follow up shor
         parts: [{ text: `${systemPrompt}\n\nCustomer message: """${customerMessage}"""` }],
       },
     ],
-          generationConfig: { temperature: 0.4, maxOutputTokens: 400 },
+    generationConfig: { temperature: 0.4, maxOutputTokens: 400 },
   };
 
   const resp = await fetch(GEMINI_URL, {
@@ -129,6 +162,8 @@ async function pollInbound() {
       try {
         await sendWhatsApp(customerPhone, reply);
       } catch (err) {
+        // Sandbox requires a Content Template for outbound sends; this will fail
+        // until a real (non-sandbox) WhatsApp number is used. Logged, not fatal.
         console.error("WhatsApp send skipped (sandbox template limit):", err.message);
       }
     }
@@ -307,8 +342,11 @@ app.get("/", (req, res) => {
   res.send(CHAT_PAGE);
 });
 
-app.post("/chat", async (req, res) => {
-  const customerMessage = ((req.body && req.body.message) || "").toString();
+app.post("/chat", rateLimit(20), async (req, res) => {
+  const customerMessage = ((req.body && req.body.message) || "").toString().slice(0, 1000);
+  if (!customerMessage.trim()) {
+    return res.json({ reply: "Sorry, I didn't get a message - can you try again?" });
+  }
   let reply;
   try {
     reply = await askGemini(customerMessage);
@@ -318,8 +356,8 @@ app.post("/chat", async (req, res) => {
   res.json({ reply });
 });
 
-app.post("/whatsapp", async (req, res) => {
-  const customerMessage = (req.body.Body || "").toString();
+app.post("/whatsapp", rateLimit(20), async (req, res) => {
+  const customerMessage = (req.body.Body || "").toString().slice(0, 1000);
   let reply;
   try {
     reply = await askGemini(customerMessage);
